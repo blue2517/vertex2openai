@@ -1,12 +1,13 @@
 import base64
 import re
 import json
+import threading
 import time
 import uuid
 import random 
 import httpx
 import concurrent.futures
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Callable
 import config as app_config
 import model_capabilities as mc
 from runtime_state import app_state
@@ -218,10 +219,34 @@ def build_tool_call_id(fc: Any, part: Any,
     return real_id
 
 
+_MISSING_SIG_WARN_LOCK = threading.Lock()
+_MISSING_SIG_WARN_ATTR = "_missing_thought_sig_warned"
+
+
+def warn_missing_thought_signatures(missing_count: int, dedupe_target: Any = None) -> bool:
+    """Emit at most one summary warning per request when historical tool calls lack signatures."""
+    if missing_count <= 0:
+        return False
+    if dedupe_target is not None:
+        with _MISSING_SIG_WARN_LOCK:
+            if getattr(dedupe_target, _MISSING_SIG_WARN_ATTR, False):
+                return False
+            try:
+                setattr(dedupe_target, _MISSING_SIG_WARN_ATTR, True)
+            except Exception:
+                pass
+    print(f"⚠️ [工具调用] 本次请求有 {missing_count} 处历史工具调用的必需思考签名无法恢复，"
+          "已使用官方跳过校验哨兵。请求不会失败，但模型表现可能下降。")
+    return True
+
+
 def resolve_tool_call_signature(tool_call_id: str,
                                 require_signature: bool = False,
                                 explicit_signature: Optional[bytes] = None,
-                                explicit_unsigned: bool = False) -> Tuple[str, Optional[bytes]]:
+                                explicit_unsigned: bool = False,
+                                *,
+                                emit_warning: bool = True,
+                                on_sentinel: Optional[Callable[[], None]] = None) -> Tuple[str, Optional[bytes]]:
     """Restore ``(real id, signature)`` with explicit OpenAI metadata first.
 
     The skip sentinel is used only for the first call in a required Gemini 3
@@ -247,8 +272,10 @@ def resolve_tool_call_signature(tool_call_id: str,
 
     if sig is None and require_signature and not is_unsigned_follower:
         sig = SKIP_VALIDATOR_SENTINEL
-        print("⚠️ [工具调用] 必需的思考签名无法恢复，已使用官方跳过校验哨兵。"
-              "请求不会失败，但模型表现可能下降。")
+        if on_sentinel is not None:
+            on_sentinel()
+        elif emit_warning:
+            warn_missing_thought_signatures(1)
 
     return real_id, sig
 
@@ -327,13 +354,21 @@ def _coerce_tool_response(content: Any) -> Dict[str, Any]:
     return {"result": content}
 
 
-def create_gemini_prompt(messages: List[OpenAIMessage], model_name: str = "") -> List[types.Content]:
+def create_gemini_prompt(messages: List[OpenAIMessage],
+                         model_name: str = "",
+                         warn_dedupe_target: Any = None) -> List[types.Content]:
     """OpenAI 消息 → Gemini contents。
 
     model_name 用于判断是否需要对缺失的思考签名启用官方哨兵（仅 Gemini 3.x 强校验）。
     留空表示“未知模型”，此时不注入哨兵——调用方（express_sdk）总会传真实模型名。
     """
     require_sig = _requires_signature(model_name)
+    missing_sig_count = 0
+
+    def _record_missing_sig() -> None:
+        nonlocal missing_sig_count
+        missing_sig_count += 1
+
     raw_gemini_messages = []
     tool_name_by_id = {}
     for prior in messages:
@@ -404,6 +439,7 @@ def create_gemini_prompt(messages: List[OpenAIMessage], model_name: str = "") ->
                     require_signature=require_sig and tool_index == 0,
                     explicit_signature=explicit_sig,
                     explicit_unsigned=tool_index > 0,
+                    on_sentinel=_record_missing_sig,
                 )
 
                 fc_kwargs = {"name": function_name, "args": parsed_arguments}
@@ -584,6 +620,9 @@ def create_gemini_prompt(messages: List[OpenAIMessage], model_name: str = "") ->
             previous.parts.extend(msg.parts)
         else:
             merged_messages.append(msg)
+
+    if missing_sig_count > 0:
+        warn_missing_thought_signatures(missing_sig_count, dedupe_target=warn_dedupe_target)
 
     return merged_messages
 

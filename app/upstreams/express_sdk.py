@@ -273,7 +273,11 @@ class ExpressSDKUpstream(BaseUpstream):
 
         # 传入真实模型名：create_gemini_prompt 需要它来判断是否对缺失的思考签名
         # 启用官方哨兵（仅 Gemini 3.x 强校验，见 message_processing.resolve_tool_call_signature）
-        prompt_func = partial(create_gemini_prompt, model_name=base_model_name)
+        prompt_func = partial(
+            create_gemini_prompt,
+            model_name=base_model_name,
+            warn_dedupe_target=request_obj,
+        )
 
         if app_state.get_setting("debug_outbound", False):
             _dbg = {k: v for k, v in gen_config_dict.items()

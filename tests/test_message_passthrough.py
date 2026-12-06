@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 import subprocess
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -13,8 +14,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 import config
 import main
 import model_capabilities as mc
-from message_processing import create_gemini_prompt
-from models import OpenAIRequest
+from message_processing import create_gemini_prompt, resolve_tool_call_signature
+from models import OpenAIMessage, OpenAIRequest
+from signature_store import SKIP_VALIDATOR_SENTINEL
 from upstreams import cookie_proxy, express_sdk
 
 
@@ -154,3 +156,82 @@ def test_dashboard_javascript_remains_valid_after_control_removal():
     for source in scripts:
         result = subprocess.run([node, '--check'], input=source, text=True, encoding='utf-8', capture_output=True)
         assert result.returncode == 0, result.stderr
+
+
+def _tool_call_history_messages(prefix: str):
+    id1 = f'{prefix}_call_1_{uuid.uuid4().hex[:8]}'
+    id2a = f'{prefix}_call_2a_{uuid.uuid4().hex[:8]}'
+    id2b = f'{prefix}_call_2b_{uuid.uuid4().hex[:8]}'
+    return [
+        OpenAIMessage(role='user', content='start'),
+        OpenAIMessage(
+            role='assistant',
+            content=None,
+            tool_calls=[{'id': id1, 'type': 'function', 'function': {'name': 'tool_a', 'arguments': '{}'}}],
+        ),
+        OpenAIMessage(role='tool', tool_call_id=id1, name='tool_a', content='{"ok": 1}'),
+        OpenAIMessage(
+            role='assistant',
+            content=None,
+            tool_calls=[
+                {'id': id2a, 'type': 'function', 'function': {'name': 'tool_b', 'arguments': '{}'}},
+                {'id': id2b, 'type': 'function', 'function': {'name': 'tool_c', 'arguments': '{}'}},
+            ],
+        ),
+        OpenAIMessage(role='tool', tool_call_id=id2a, name='tool_b', content='{"ok": 2}'),
+        OpenAIMessage(role='tool', tool_call_id=id2b, name='tool_c', content='{"ok": 3}'),
+        OpenAIMessage(role='user', content='continue'),
+    ]
+
+
+def test_missing_signature_warning_is_aggregated_and_deduplicated_per_request(capsys):
+    msgs = _tool_call_history_messages('express')
+    contents = create_gemini_prompt(msgs, model_name='gemini-4-carbon')
+    model_turns = [c for c in contents if c.role == 'model']
+    assert len(model_turns) == 2
+    assert model_turns[0].parts[0].thought_signature == SKIP_VALIDATOR_SENTINEL
+    assert model_turns[1].parts[0].thought_signature == SKIP_VALIDATOR_SENTINEL
+    assert model_turns[1].parts[1].thought_signature is None
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if '跳过校验哨兵' in line]
+    assert len(lines) == 1
+    assert '2 处历史工具调用' in lines[0]
+
+    req = OpenAIRequest(model='gemini-4-carbon', messages=_tool_call_history_messages('dedupe'))
+    create_gemini_prompt(req.messages, model_name='gemini-4-carbon', warn_dedupe_target=req)
+    create_gemini_prompt(req.messages, model_name='gemini-4-carbon', warn_dedupe_target=req)
+    lines = [line for line in capsys.readouterr().out.splitlines() if '跳过校验哨兵' in line]
+    assert len(lines) == 1
+    assert '_missing_thought_sig_warned' not in req.model_dump()
+    assert '_missing_thought_sig_warned' not in (req.model_extra or {})
+
+    fresh_req = OpenAIRequest(model='gemini-4-carbon', messages=_tool_call_history_messages('fresh'))
+    create_gemini_prompt(fresh_req.messages, model_name='gemini-4-carbon', warn_dedupe_target=fresh_req)
+    lines = [line for line in capsys.readouterr().out.splitlines() if '跳过校验哨兵' in line]
+    assert len(lines) == 1
+
+
+def test_cookie_proxy_aggregates_and_deduplicates_missing_signature_warning(capsys):
+    req = OpenAIRequest(model='gemini-4-carbon', messages=_tool_call_history_messages('cookie'))
+    body1 = cookie_proxy._build_batch_graphql_body('proj', 'gemini-4-carbon', req)
+    body2 = cookie_proxy._build_batch_graphql_body('proj', 'gemini-4-carbon', req)
+    assert body1['variables']['contents'] == body2['variables']['contents']
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if '跳过校验哨兵' in line]
+    assert len(lines) == 1
+    assert '2 处历史工具调用' in lines[0]
+
+
+def test_resolve_tool_call_signature_standalone_warning_flag(capsys):
+    _, sig1 = resolve_tool_call_signature(f'standalone_{uuid.uuid4().hex[:8]}', require_signature=True)
+    assert sig1 == SKIP_VALIDATOR_SENTINEL
+    lines = [line for line in capsys.readouterr().out.splitlines() if '跳过校验哨兵' in line]
+    assert len(lines) == 1
+
+    _, sig2 = resolve_tool_call_signature(
+        f'silent_{uuid.uuid4().hex[:8]}',
+        require_signature=True,
+        emit_warning=False,
+    )
+    assert sig2 == SKIP_VALIDATOR_SENTINEL
+    assert capsys.readouterr().out == ''

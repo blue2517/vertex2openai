@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, PrivateAttr
 from typing import Any, Literal
 
 # Define data models
@@ -68,5 +68,6 @@ class OpenAIRequest(BaseModel):
     tool_choice: str | dict[str, Any] | None = None
     # 流式用量开关（OpenAI: {"include_usage": true}）
     stream_options: dict[str, Any] | None = None
+    _missing_thought_sig_warned: bool = PrivateAttr(default=False)
 
     model_config = ConfigDict(extra='allow')

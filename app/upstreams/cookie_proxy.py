@@ -36,6 +36,7 @@ from message_processing import (
     thought_signature_extra,
     ordinary_part_metadata,
     _requires_signature,
+    warn_missing_thought_signatures,
 )
 from logger import stats
 from usage_stats import format_cookie_label, format_proxy_label, usage_ledger
@@ -447,7 +448,8 @@ def _attach_message_signature(parts: list[dict], message: Any) -> None:
     target["thoughtSignature"] = encoded
 
 
-def _convert_messages_to_contents(messages: list, model_name: str = "", native_tools: bool = True) -> tuple:
+def _convert_messages_to_contents(messages: list, model_name: str = "", native_tools: bool = True,
+                                  warn_dedupe_target: Any = None) -> tuple:
     """OpenAI messages → batchGraphql contents.
 
     Native mode emits camelCase ``functionCall`` / ``functionResponse`` Parts.
@@ -457,6 +459,12 @@ def _convert_messages_to_contents(messages: list, model_name: str = "", native_t
     contents = []
     system_parts = []
     require_sig = _requires_signature(model_name)
+    missing_sig_count = 0
+
+    def _record_missing_sig() -> None:
+        nonlocal missing_sig_count
+        missing_sig_count += 1
+
     call_names = {}
     for message in messages or []:
         for tc in (getattr(message, "tool_calls", None) or []):
@@ -513,6 +521,7 @@ def _convert_messages_to_contents(messages: list, model_name: str = "", native_t
                     require_signature=require_sig and tool_index == 0,
                     explicit_signature=explicit_sig,
                     explicit_unsigned=tool_index > 0,
+                    on_sentinel=_record_missing_sig,
                 )
                 part = {"functionCall": {
                     "name": str(fn.get("name") or "unknown"),
@@ -579,6 +588,9 @@ def _convert_messages_to_contents(messages: list, model_name: str = "", native_t
         else:
             merged.append(c)
 
+    if missing_sig_count > 0:
+        warn_missing_thought_signatures(missing_sig_count, dedupe_target=warn_dedupe_target)
+
     system_text = "\n".join(t for t in system_parts if t) if system_parts else None
     return merged, system_text
 
@@ -600,7 +612,11 @@ def _build_batch_graphql_body(
     native_tools: bool = True,
 ) -> dict:
     contents, system_text = _convert_messages_to_contents(
-        request.messages, model_name=model_name, native_tools=native_tools)
+        request.messages,
+        model_name=model_name,
+        native_tools=native_tools,
+        warn_dedupe_target=request,
+    )
     model_path = f"projects/{project_id}/locations/global/publishers/google/models/{model_name}"
 
     settings = app_state.get_effective_settings(model_name)
